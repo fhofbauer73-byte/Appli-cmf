@@ -1,0 +1,208 @@
+name: Construire APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Ecrire le projet
+        run: |
+          cat > settings.gradle <<'FIN_FICHIER'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          FIN_FICHIER
+          mkdir -p "$(dirname app/build.gradle)"
+          cat > app/build.gradle <<'FIN_FICHIER'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'fr.radar'
+            compileSdk 34
+            defaultConfig { applicationId 'fr.radar'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          FIN_FICHIER
+          mkdir -p "$(dirname app/src/main/AndroidManifest.xml)"
+          cat > app/src/main/AndroidManifest.xml <<'FIN_FICHIER'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="Radar LFLB" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          FIN_FICHIER
+          mkdir -p "$(dirname app/src/main/java/fr/radar/MainActivity.java)"
+          cat > app/src/main/java/fr/radar/MainActivity.java <<'FIN_FICHIER'
+          package fr.radar;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.webkit.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          import org.json.*;
+
+          public class MainActivity extends Activity {
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              WebView w = new WebView(this);
+              w.getSettings().setJavaScriptEnabled(true);
+              w.getSettings().setUserAgentString(w.getSettings().getUserAgentString() + " RadarPerso/1.0");
+              w.setWebViewClient(new WebViewClient() {
+                @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                  android.net.Uri u = r.getUrl();
+                  if (!"radar.app".equals(u.getHost())) return null;
+                  try {
+                    String p = u.getPath();
+                    if (p.equals("/")) return reply(200, "text/html", getAssets().open("index.html"));
+                    if (p.equals("/api/avions")) return json(200, avions(Double.parseDouble(u.getQueryParameter("lat")), Double.parseDouble(u.getQueryParameter("lon"))));
+                    String c = u.getQueryParameter("icao");
+                    if (c == null || !c.matches("[A-Z]{4}")) return json(400, "{\"erreur\":\"code invalide\"}");
+                    String base = "https://aviationweather.gov/api/data/";
+                    if (p.equals("/api/aeroport")) {
+                      String s = get(base + "airport?format=json&ids=" + c);
+                      return json(200, s.isEmpty() ? "[]" : s);
+                    }
+                    if (p.equals("/api/meteo")) return json(200, new JSONObject()
+                        .put("metar", get(base + "metar?format=raw&ids=" + c))
+                        .put("taf", get(base + "taf?format=raw&ids=" + c)).toString());
+                    return json(404, "{}");
+                  } catch (Exception e) {
+                    return json(502, "{\"erreur\":" + JSONObject.quote(String.valueOf(e.getMessage())) + "}");
+                  }
+                }
+              });
+              setContentView(w);
+              w.loadUrl("https://radar.app/");
+            }
+
+            long pauseLol = 0;
+            String dernier;
+
+            String avions(double lat, double lon) throws Exception {
+              String source = "adsb.fi";
+              JSONObject d;
+              try {
+                d = new JSONObject(get("https://opendata.adsb.fi/api/v3/lat/" + lat + "/lon/" + lon + "/dist/60"));
+              } catch (Exception e) {
+                if (System.currentTimeMillis() - pauseLol < 180000) {
+                  if (dernier != null) return dernier;
+                  throw e;
+                }
+                pauseLol = System.currentTimeMillis();
+                source = "adsb.lol";
+                d = new JSONObject(get("https://api.adsb.lol/v2/point/" + lat + "/" + lon + "/60"));
+              }
+              JSONArray ac = d.optJSONArray("ac");
+              if (ac == null) ac = d.optJSONArray("aircraft");
+              dernier = new JSONObject().put("source", source).put("heure", System.currentTimeMillis() / 1000)
+                  .put("ac", ac == null ? new JSONArray() : ac).toString();
+              return dernier;
+            }
+
+            static String get(String url) throws IOException {
+              HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+              c.setConnectTimeout(8000);
+              c.setReadTimeout(8000);
+              c.setRequestProperty("User-Agent", "RadarPerso/1.0 (usage personnel)");
+              if (c.getResponseCode() >= 400) throw new IOException("HTTP " + c.getResponseCode());
+              if (c.getResponseCode() == 204) return "";
+              try (Scanner s = new Scanner(c.getInputStream(), "UTF-8").useDelimiter("\\A")) {
+                return s.hasNext() ? s.next().trim() : "";
+              }
+            }
+            static WebResourceResponse reply(int code, String type, InputStream in) {
+              return new WebResourceResponse(type, "utf-8", code, code == 200 ? "OK" : "Erreur", new HashMap<String, String>(), in);
+            }
+            static WebResourceResponse json(int code, String s) {
+              return reply(code, "application/json", new ByteArrayInputStream(s.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            }
+          }
+          FIN_FICHIER
+          mkdir -p "$(dirname app/src/main/assets/index.html)"
+          cat > app/src/main/assets/index.html <<'FIN_FICHIER'
+          <!doctype html><html lang="fr"><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1"><title>Radar de l’aéroport</title>
+          <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+          <style>
+          :root{--fond:#1f2329;--ligne:#3a414b;--txt:#eef1f4;--gris:#9aa5b1;--jaune:#ffcc1a}
+          *{box-sizing:border-box}body{margin:0;height:100dvh;display:flex;flex-direction:column;background:var(--fond);color:var(--txt);font:14px system-ui,sans-serif}
+          header{display:flex;gap:10px;padding:8px 12px;align-items:center;border-bottom:3px solid var(--jaune)}
+          header b{font-size:17px;margin-right:auto}input{width:80px;background:#111418;color:var(--txt);border:1px solid var(--ligne);padding:6px;text-transform:uppercase}
+          main{flex:1;display:flex;min-height:0}#carte{flex:1;background:#111418}aside{width:340px;display:flex;flex-direction:column;border-left:1px solid var(--ligne)}
+          nav{display:flex}nav button{flex:1;background:none;color:var(--gris);border:0;border-bottom:2px solid var(--ligne);padding:10px 2px;cursor:pointer;font:inherit}
+          nav button.on{color:var(--jaune);border-color:var(--jaune)}#liste{overflow:auto;flex:1}
+          .vol{padding:9px 12px;border-bottom:1px solid var(--ligne);cursor:pointer}.vol b{color:var(--jaune)}.vol div{color:var(--gris)}
+          pre{white-space:pre-wrap;margin:0;padding:8px 12px;font-size:12px;border-top:1px solid var(--ligne);max-height:34%;overflow:auto}
+          #etat{color:var(--gris);font-size:12px}.av{background:none;border:0}.av svg{display:block;filter:drop-shadow(0 0 2px #000)}
+          @media(max-width:700px){main{flex-direction:column}aside{width:auto;height:50%;border:0}}
+          </style></head><body>
+          <header><b id="nom">Radar</b><span id="etat">Connexion…</span><input id="icao" value="LFLB" maxlength="4" aria-label="Code OACI"></header>
+          <main><div id="carte"></div><aside><nav></nav><div id="liste"></div><pre id="meteo">Météo…</pre></aside></main>
+          <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+          <script>
+          const $=s=>document.querySelector(s), esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+          const carte=L.map('carte').setView([45.638,5.88],10), marques={};
+          L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap · vols adsb.fi / adsb.lol'}).addTo(carte);
+          let apt={lat:45.638,lon:5.88,elev:779},vols=[],onglet='Tous';
+          const json=async u=>{const r=await fetch(u),d=await r.json();if(!r.ok)throw Error(d.erreur);return d};
+          const rad=Math.PI/180;
+          function geo(a){const x=(a.lon-apt.lon)*Math.cos(apt.lat*rad)*60,y=(a.lat-apt.lat)*60;return{d:Math.hypot(x,y),vers:(Math.atan2(-x,-y)/rad+360)%360}}
+          function classer(a){
+           const {d,vers}=geo(a),sol=a.alt_baro==='ground',alt=sol?apt.elev:a.alt_baro,vz=a.baro_rate??a.geom_rate??0;
+           const ecart=Math.abs(((a.track??0)-vers+540)%360-180);
+           a.d=d;
+           if(d<3&&(sol||(a.gs<50&&alt<apt.elev+200)))return'Au sol';
+           if(sol||d>30||alt==null||alt>apt.elev+14000)return'Transit';
+           if(vz<-200&&(ecart<70||d<6))return'Arrivées';
+           if(vz>200&&(ecart>110||d<6))return'Départs';
+           return'Transit'}
+          function liste(){
+           const noms=['Tous','Arrivées','Départs','Au sol'];
+           $('nav').innerHTML=noms.map(n=>`<button class="${n===onglet?'on':''}">${n} ${n==='Tous'?vols.length:vols.filter(v=>v.cat===n).length}</button>`).join('');
+           document.querySelectorAll('nav button').forEach((b,i)=>b.onclick=()=>{onglet=noms[i];liste()});
+           const l=vols.filter(v=>onglet==='Tous'||v.cat===onglet).sort((a,b)=>a.d-b.d);
+           $('#liste').innerHTML=l.map(v=>`<div class="vol" data-h="${esc(v.hex)}"><b>${esc(v.flight?.trim()||v.r||v.hex)}</b> ${esc(v.t)} ${esc(v.r)}<div>${esc(v.cat)}, ${v.alt_baro==='ground'?'au sol':esc(v.alt_baro??'?')+' ft'}, ${Math.round(v.gs||0)} kt, ${v.d.toFixed(1)} NM</div></div>`).join('')||'<div class="vol">Aucun avion reçu dans cette catégorie.</div>';
+           document.querySelectorAll('[data-h]').forEach(e=>e.onclick=()=>{const m=marques[e.dataset.h];carte.setView(m.getLatLng(),12);m.openPopup()})}
+          async function maj(){
+           const code=apt.code;
+           try{const r=await json(`/api/avions?lat=${apt.lat}&lon=${apt.lon}`);if(code!==apt.code)return;
+            vols=r.ac.filter(a=>a.lat!=null&&!(a.seen_pos>60));
+            vols.forEach(a=>{a.cat=classer(a);
+             const icone=L.divIcon({className:'av',iconSize:[26,26],html:`<svg width="26" height="26" viewBox="0 0 24 24" style="transform:rotate(${+a.track||0}deg)"><path fill="#ffcc1a" stroke="#222" d="M12 1l2 8 9 5v2l-9-2-1 6 3 2v1l-4-1-4 1v-1l3-2-1-6-9 2v-2l9-5z"/></svg>`});
+             const m=marques[a.hex]||=L.marker([a.lat,a.lon]).addTo(carte).bindPopup('');
+             m.setLatLng([a.lat,a.lon]).setIcon(icone).setPopupContent(`<b>${esc(a.flight?.trim()||a.hex)}</b><br>${esc(a.t)} ${esc(a.r)}<br>${esc(a.cat)}`)});
+            for(const h in marques)if(!vols.some(v=>v.hex===h)){marques[h].remove();delete marques[h]}
+            $('#etat').textContent=`${r.source}, ${new Date(r.heure*1000).toLocaleTimeString('fr-FR')}`;liste()
+           }catch(e){$('#etat').textContent='Vols indisponibles : '+e.message}}
+          async function meteo(){
+           try{const m=await json('/api/meteo?icao='+apt.code);$('#meteo').textContent=(m.metar||'Pas de METAR publié')+'\n\n'+(m.taf||'Pas de TAF publié')}
+           catch(e){$('#meteo').textContent='Météo indisponible : '+e.message}}
+          async function choisir(code){
+           try{const [a]=await json('/api/aeroport?icao='+code);if(!a)throw Error('aéroport inconnu');
+            apt={code,lat:+a.lat,lon:+a.lon,elev:(+a.elev||0)*3.281};$('#nom').textContent=code+' '+(a.name||'');carte.setView([apt.lat,apt.lon],10)
+           }catch(e){$('#etat').textContent=e.message;if(apt.code)return;apt.code=code}
+           maj();meteo()}
+          $('#icao').onchange=e=>choisir(e.target.value.toUpperCase());
+          choisir('LFLB');
+          (async function boucle(){await new Promise(r=>setTimeout(r,5000));if(apt.code)await maj();boucle()})();
+          setInterval(meteo,300000);
+          </script></body></html>
+          FIN_FICHIER
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: radar-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
